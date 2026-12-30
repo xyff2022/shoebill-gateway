@@ -50,6 +50,6 @@ final class RedisKeys {
     }
 
     static String liteTopic(long groupId, long modelId, long userId) {
-        return "q:" + groupId + ":" + modelId + ":" + userId;
+        return "q_" + groupId + "_" + modelId + "_" + userId;
     }
 }

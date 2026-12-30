@@ -179,7 +179,7 @@ public class ChatAdmissionService {
                 ? ctx.model().maxWaitSeconds()
                 : ctx.snapshot().defaultMaxWaitSeconds();
         long deadlineMs = ctx.arriveAtMs() + maxWaitSec * 1000L;
-        String liteTopic = "q:" + ctx.user().groupId() + ":" + ctx.model().modelId() + ":" + ctx.user().userId();
+        String liteTopic = "q_" + ctx.user().groupId() + "_" + ctx.model().modelId() + "_" + ctx.user().userId();
 
         long inputEst = tokenEstimator.estimateInputTokens(rootNode.get("messages"));
         long outputEst = tokenEstimator.estimateOutputTokens(rootNode, ctx.model().maxOutputTokens());
@@ -216,7 +216,7 @@ public class ChatAdmissionService {
                 ? ctx.model().maxWaitSeconds()
                 : ctx.snapshot().defaultMaxWaitSeconds();
         long deadlineMs = ctx.arriveAtMs() + maxWaitSec * 1000L;
-        String liteTopic = "q:" + ctx.user().groupId() + ":" + ctx.model().modelId() + ":" + ctx.user().userId();
+        String liteTopic = "q_" + ctx.user().groupId() + "_" + ctx.model().modelId() + "_" + ctx.user().userId();
 
         long inputEst = tokenEstimator.estimateInputTokens(rootNode.get("messages"));
         long outputEst = tokenEstimator.estimateOutputTokens(rootNode, ctx.model().maxOutputTokens());
