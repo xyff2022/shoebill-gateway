@@ -114,12 +114,16 @@ public class ChatAdmissionService {
     public List<ModelPolicy> listAllowedModels(String authorizationHeader) {
         GatewayConfigSnapshot snap = snapshotStore.get();
         KeyIdentity identity = authenticateKey(authorizationHeader, snap);
+        UserIdentity user = snap.byUserId().get(identity.userId());
+        if (user == null || !"active".equals(user.status())) {
+            throw new BizException(401, GatewayErrorCodes.INVALID_API_KEY, "Invalid or disabled API key.");
+        }
         List<ModelPolicy> allowed = new ArrayList<>();
         for (ModelPolicy model : snap.byModelId().values()) {
             if (!"active".equals(model.status())) {
                 continue;
             }
-            if (snap.findGroupModel(identity.groupId(), model.modelId()) != null) {
+            if (snap.findGroupModel(user.groupId(), model.modelId()) != null) {
                 allowed.add(model);
             }
         }
