@@ -173,20 +173,46 @@ public class PendingRequest {
         return billingFinalized.compareAndSet(false, true);
     }
 
+    private final Object callbackLock = new Object();
+    private boolean queueTimersCancelled = false;
+    private boolean startUpstreamRequested = false;
+    private boolean startUpstreamExecuted = false;
+    private boolean queuedCancelRequested = false;
+    private boolean queuedTimeoutRequested = false;
+
     public void setQueueHeartbeatFuture(ScheduledFuture<?> future) {
-        this.queueHeartbeatFuture = future;
+        boolean cancelNow;
+        synchronized (callbackLock) {
+            this.queueHeartbeatFuture = future;
+            cancelNow = queueTimersCancelled || state.get() != LocalState.QUEUED;
+        }
+        if (cancelNow && future != null) {
+            future.cancel(false);
+        }
     }
 
     public void setQueueDeadlineFuture(ScheduledFuture<?> future) {
-        this.queueDeadlineFuture = future;
+        boolean cancelNow;
+        synchronized (callbackLock) {
+            this.queueDeadlineFuture = future;
+            cancelNow = queueTimersCancelled || state.get() != LocalState.QUEUED;
+        }
+        if (cancelNow && future != null) {
+            future.cancel(false);
+        }
     }
 
     public void cancelQueueTimers() {
-        ScheduledFuture<?> hb = this.queueHeartbeatFuture;
+        ScheduledFuture<?> hb;
+        ScheduledFuture<?> dl;
+        synchronized (callbackLock) {
+            queueTimersCancelled = true;
+            hb = this.queueHeartbeatFuture;
+            dl = this.queueDeadlineFuture;
+        }
         if (hb != null) {
             hb.cancel(false);
         }
-        ScheduledFuture<?> dl = this.queueDeadlineFuture;
         if (dl != null) {
             dl.cancel(false);
         }
@@ -231,32 +257,76 @@ public class PendingRequest {
     }
 
     public void setStartUpstreamCallback(Runnable callback) {
-        this.startUpstreamCallback = callback;
+        Runnable runNow = null;
+        synchronized (callbackLock) {
+            this.startUpstreamCallback = callback;
+            if (startUpstreamRequested && !startUpstreamExecuted && callback != null) {
+                startUpstreamExecuted = true;
+                runNow = callback;
+            }
+        }
+        if (runNow != null) {
+            runNow.run();
+        }
     }
 
     public void startUpstreamAsync() {
-        Runnable cb = this.startUpstreamCallback;
-        if (cb != null) {
-            cb.run();
+        Runnable runNow = null;
+        synchronized (callbackLock) {
+            startUpstreamRequested = true;
+            if (!startUpstreamExecuted && startUpstreamCallback != null) {
+                startUpstreamExecuted = true;
+                runNow = startUpstreamCallback;
+            }
+        }
+        if (runNow != null) {
+            runNow.run();
         }
     }
 
     public void setQueueTerminationCallbacks(Runnable cancelQueuedCallback, Runnable timeoutQueuedCallback) {
-        this.cancelQueuedCallback = cancelQueuedCallback;
-        this.timeoutQueuedCallback = timeoutQueuedCallback;
+        Runnable runNow = null;
+        synchronized (callbackLock) {
+            this.cancelQueuedCallback = cancelQueuedCallback;
+            this.timeoutQueuedCallback = timeoutQueuedCallback;
+            if (queuedTimeoutRequested && timeoutQueuedCallback != null) {
+                queuedTimeoutRequested = false;
+                runNow = timeoutQueuedCallback;
+            } else if (queuedCancelRequested && cancelQueuedCallback != null) {
+                queuedCancelRequested = false;
+                runNow = cancelQueuedCallback;
+            }
+        }
+        if (runNow != null) {
+            runNow.run();
+        }
     }
 
     public void triggerQueuedCancel() {
-        Runnable cb = this.cancelQueuedCallback;
-        if (cb != null) {
-            cb.run();
+        Runnable runNow = null;
+        synchronized (callbackLock) {
+            if (cancelQueuedCallback != null) {
+                runNow = cancelQueuedCallback;
+            } else {
+                queuedCancelRequested = true;
+            }
+        }
+        if (runNow != null) {
+            runNow.run();
         }
     }
 
     public void triggerQueuedTimeout() {
-        Runnable cb = this.timeoutQueuedCallback;
-        if (cb != null) {
-            cb.run();
+        Runnable runNow = null;
+        synchronized (callbackLock) {
+            if (timeoutQueuedCallback != null) {
+                runNow = timeoutQueuedCallback;
+            } else {
+                queuedTimeoutRequested = true;
+            }
+        }
+        if (runNow != null) {
+            runNow.run();
         }
     }
 

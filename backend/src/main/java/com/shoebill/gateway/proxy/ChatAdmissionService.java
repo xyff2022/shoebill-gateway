@@ -114,12 +114,16 @@ public class ChatAdmissionService {
     public List<ModelPolicy> listAllowedModels(String authorizationHeader) {
         GatewayConfigSnapshot snap = snapshotStore.get();
         KeyIdentity identity = authenticateKey(authorizationHeader, snap);
+        UserIdentity user = snap.byUserId().get(identity.userId());
+        if (user == null || !"active".equals(user.status())) {
+            throw new BizException(401, GatewayErrorCodes.INVALID_API_KEY, "Invalid or disabled API key.");
+        }
         List<ModelPolicy> allowed = new ArrayList<>();
         for (ModelPolicy model : snap.byModelId().values()) {
             if (!"active".equals(model.status())) {
                 continue;
             }
-            if (snap.findGroupModel(identity.groupId(), model.modelId()) != null) {
+            if (snap.findGroupModel(user.groupId(), model.modelId()) != null) {
                 allowed.add(model);
             }
         }
@@ -179,7 +183,7 @@ public class ChatAdmissionService {
                 ? ctx.model().maxWaitSeconds()
                 : ctx.snapshot().defaultMaxWaitSeconds();
         long deadlineMs = ctx.arriveAtMs() + maxWaitSec * 1000L;
-        String liteTopic = "q:" + ctx.user().groupId() + ":" + ctx.model().modelId() + ":" + ctx.user().userId();
+        String liteTopic = "q_" + ctx.user().groupId() + "_" + ctx.model().modelId() + "_" + ctx.user().userId();
 
         long inputEst = tokenEstimator.estimateInputTokens(rootNode.get("messages"));
         long outputEst = tokenEstimator.estimateOutputTokens(rootNode, ctx.model().maxOutputTokens());
@@ -216,7 +220,7 @@ public class ChatAdmissionService {
                 ? ctx.model().maxWaitSeconds()
                 : ctx.snapshot().defaultMaxWaitSeconds();
         long deadlineMs = ctx.arriveAtMs() + maxWaitSec * 1000L;
-        String liteTopic = "q:" + ctx.user().groupId() + ":" + ctx.model().modelId() + ":" + ctx.user().userId();
+        String liteTopic = "q_" + ctx.user().groupId() + "_" + ctx.model().modelId() + "_" + ctx.user().userId();
 
         long inputEst = tokenEstimator.estimateInputTokens(rootNode.get("messages"));
         long outputEst = tokenEstimator.estimateOutputTokens(rootNode, ctx.model().maxOutputTokens());
@@ -395,6 +399,9 @@ public class ChatAdmissionService {
     }
 
     private void startQueuedLifecycleTimers(PrecheckedContext ctx, PendingRequest pr) {
+        if (pr.currentState() != PendingRequest.LocalState.QUEUED) {
+            return;
+        }
         if (pr.stream()) {
             long hbIntervalSec = Math.max(1L, properties.ratelimiter().queueHeartbeatIntervalSeconds());
             pr.setQueueHeartbeatFuture(queueHeartbeatScheduler.scheduleAtFixedRate(() -> {

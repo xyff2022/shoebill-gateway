@@ -26,6 +26,7 @@ import java.time.LocalDateTime;
 import java.time.ZoneId;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
@@ -75,8 +76,11 @@ public class ChatStreamSession implements SseLineSubscriber.StreamEventSink {
     private final AtomicBoolean callerFinished = new AtomicBoolean(false);
     private final AtomicBoolean leaseReleased = new AtomicBoolean(false);
     private final AtomicBoolean detachMode = new AtomicBoolean(false);
+    private final AtomicBoolean forceStopped = new AtomicBoolean(false);
     private final AtomicBoolean upstreamStarted = new AtomicBoolean(false);
     private final AtomicLong outputUtf8Bytes = new AtomicLong(0L);
+    private final ConcurrentLinkedQueue<Runnable> writeQueue = new ConcurrentLinkedQueue<>();
+    private final AtomicBoolean writeDraining = new AtomicBoolean(false);
 
     private volatile SseLineSubscriber subscriber;
     private volatile long execStartedAtMs;
@@ -171,18 +175,25 @@ public class ChatStreamSession implements SseLineSubscriber.StreamEventSink {
         if (pr.stream()) {
             SseLineSubscriber sub = new SseLineSubscriber(this);
             this.subscriber = sub;
+            HttpResponse.BodyHandler<Void> bodyHandler = responseInfo -> {
+                int statusCode = responseInfo.statusCode();
+                sub.onUpstreamHeaders(statusCode);
+                if (statusCode >= 400) {
+                    return HttpResponse.BodySubscribers.discarding();
+                }
+                return HttpResponse.BodySubscribers.fromLineSubscriber(sub);
+            };
             CompletableFuture<HttpResponse<Void>> future = upstreamHttpClient.sendAsync(
                     httpRequest,
-                    HttpResponse.BodyHandlers.fromLineSubscriber(sub)
+                    bodyHandler
             );
             pr.setUpstreamStreamFuture(future);
-            future.thenAccept(resp -> sub.onUpstreamHeaders(resp.statusCode()))
-                    .exceptionally(ex -> {
-                        if (!callerFinished.get() && !detachMode.get()) {
-                            onUpstreamStreamError(ex);
-                        }
-                        return null;
-                    });
+            future.exceptionally(ex -> {
+                if (!callerFinished.get() && !detachMode.get() && !forceStopped.get()) {
+                    onUpstreamStreamError(ex);
+                }
+                return null;
+            });
         } else {
             CompletableFuture<HttpResponse<String>> future = upstreamHttpClient.sendAsync(
                     httpRequest,
@@ -191,7 +202,7 @@ public class ChatStreamSession implements SseLineSubscriber.StreamEventSink {
             pr.setUpstreamUnaryFuture(future);
             future.thenAccept(this::onNonStreamResponse)
                     .exceptionally(ex -> {
-                        if (!callerFinished.get() || detachMode.get()) {
+                        if (!forceStopped.get() && (!callerFinished.get() || detachMode.get())) {
                             onNonStreamError(ex);
                         }
                         return null;
@@ -251,7 +262,7 @@ public class ChatStreamSession implements SseLineSubscriber.StreamEventSink {
         }
         enqueueWrite(() -> {
             synchronized (pr.writeLock()) {
-                if (pr.isStreamEnded() || callerFinished.get()) {
+                if (pr.isStreamEnded() || detachMode.get()) {
                     return;
                 }
                 try {
@@ -267,7 +278,7 @@ public class ChatStreamSession implements SseLineSubscriber.StreamEventSink {
 
     @Override
     public void onUpstreamStreamError(Throwable error) {
-        if (leaseReleased.get()) {
+        if (leaseReleased.get() || forceStopped.get()) {
             return;
         }
         if (detachMode.get()) {
@@ -282,7 +293,7 @@ public class ChatStreamSession implements SseLineSubscriber.StreamEventSink {
 
     @Override
     public void onUpstreamStreamComplete() {
-        if (leaseReleased.get()) {
+        if (leaseReleased.get() || forceStopped.get()) {
             return;
         }
         if (detachMode.get()) {
@@ -332,6 +343,7 @@ public class ChatStreamSession implements SseLineSubscriber.StreamEventSink {
         }
 
         if (model.supportsCancel()) {
+            forceStopped.set(true);
             finalUpstreamStopped = 1;
             if (subscriber != null) {
                 subscriber.cancelSubscription();
@@ -343,6 +355,7 @@ public class ChatStreamSession implements SseLineSubscriber.StreamEventSink {
             long hardCapSec = Math.max(1L, snapshot.nonCancellableHardCapSeconds());
             pr.setHardCapFuture(scheduler.schedule(() -> {
                 if (!leaseReleased.get()) {
+                    forceStopped.set(true);
                     finalUpstreamStopped = 1;
                     if (subscriber != null) {
                         subscriber.cancelSubscription();
@@ -366,6 +379,7 @@ public class ChatStreamSession implements SseLineSubscriber.StreamEventSink {
             closeCallerQuietly();
         }
         if (forceStop || model.supportsCancel()) {
+            forceStopped.set(true);
             finalUpstreamStopped = 1;
             if (subscriber != null) {
                 subscriber.cancelSubscription();
@@ -376,6 +390,9 @@ public class ChatStreamSession implements SseLineSubscriber.StreamEventSink {
     }
 
     private void onNonStreamResponse(HttpResponse<String> resp) {
+        if (forceStopped.get()) {
+            return;
+        }
         int status = resp.statusCode();
         String body = resp.body() == null ? "" : resp.body();
 
@@ -420,7 +437,7 @@ public class ChatStreamSession implements SseLineSubscriber.StreamEventSink {
     }
 
     private void onNonStreamError(Throwable error) {
-        if (leaseReleased.get()) {
+        if (leaseReleased.get() || forceStopped.get()) {
             return;
         }
         if (detachMode.get()) {
@@ -527,7 +544,33 @@ public class ChatStreamSession implements SseLineSubscriber.StreamEventSink {
     }
 
     private void enqueueWrite(Runnable task) {
-        streamWriterExecutor.execute(task);
+        writeQueue.offer(task);
+        scheduleWriteDrain();
+    }
+
+    private void scheduleWriteDrain() {
+        if (!writeDraining.compareAndSet(false, true)) {
+            return;
+        }
+        streamWriterExecutor.execute(this::drainWriteQueue);
+    }
+
+    private void drainWriteQueue() {
+        try {
+            Runnable next;
+            while ((next = writeQueue.poll()) != null) {
+                try {
+                    next.run();
+                } catch (Exception ex) {
+                    log.debug("SSE write task failed for request {}", pr.requestId(), ex);
+                }
+            }
+        } finally {
+            writeDraining.set(false);
+            if (!writeQueue.isEmpty()) {
+                scheduleWriteDrain();
+            }
+        }
     }
 
     private ResponseEntity<String> jsonErrorResponse(int httpStatus, String code, String message) {
