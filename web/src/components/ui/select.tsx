@@ -46,7 +46,7 @@ export function Select({
         <SelectPrimitive.Content
           position="popper"
           sideOffset={4}
-          className="z-[var(--sb-z-dropdown)] min-w-[var(--radix-select-trigger-width)] overflow-hidden rounded-md border border-border bg-elevated p-1 shadow-popover"
+          className="z-[70] min-w-[var(--radix-select-trigger-width)] overflow-hidden rounded-md border border-border bg-elevated p-1 shadow-popover"
         >
           <SelectPrimitive.Viewport className="max-h-[260px]">
             {options.map((opt) => (
