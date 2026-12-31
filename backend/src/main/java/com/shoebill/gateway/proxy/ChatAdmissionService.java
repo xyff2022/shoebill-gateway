@@ -399,6 +399,9 @@ public class ChatAdmissionService {
     }
 
     private void startQueuedLifecycleTimers(PrecheckedContext ctx, PendingRequest pr) {
+        if (pr.currentState() != PendingRequest.LocalState.QUEUED) {
+            return;
+        }
         if (pr.stream()) {
             long hbIntervalSec = Math.max(1L, properties.ratelimiter().queueHeartbeatIntervalSeconds());
             pr.setQueueHeartbeatFuture(queueHeartbeatScheduler.scheduleAtFixedRate(() -> {
